@@ -2311,6 +2311,29 @@ html.bjt-locked, html.bjt-locked body { overflow: hidden; }
       .dp-merge-col .attach-pick > .draft-node-edit-btn { margin-left: 28px; }
     }
     @media print { #uiTip, .ui-toast-wrap, .ld-overlay, .sel-note, .theme-pop, .ui-dd-pop, #themeCornerBar { display: none !important; } }
+
+    /* ---------- §82 iPhone safe area (installable app) ----------
+       The installable app (GitHub Pages) runs full-screen with
+       viewport-fit=cover + a translucent status bar, so the page is drawn
+       UNDER the iPhone clock/notch/Dynamic Island and the home bar. Nothing
+       here left room for that: the top bar and its ☰/buttons slid under the
+       clock. env(safe-area-inset-*) is 0 in a normal browser and in the
+       Apps Script link, so this changes nothing there. */
+    :root { --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px); }
+    html::before {
+      content: ''; position: fixed; left: 0; right: 0; top: 0; height: var(--safe-t);
+      background: var(--bg-deep); z-index: 60; pointer-events: none;
+    }
+    body { padding-top: var(--safe-t); padding-bottom: var(--safe-b); }
+    #sidebar { top: var(--safe-t); height: calc(100vh - var(--safe-t)); }
+    @media (max-width: 860px) {
+      #topbar { top: var(--safe-t); }
+      #sidebar { top: 0; height: 100vh; padding-top: calc(18px + var(--safe-t)); padding-bottom: calc(18px + var(--safe-b)); }
+    }
+    .sel-note { top: calc(14px + var(--safe-t)); }
+    .ui-toast-wrap { bottom: calc(22px + var(--safe-b)); }
+    .lightbox-counter { bottom: calc(22px + var(--safe-b)); }
+    #batchBar, #opBatchBar { padding-bottom: calc(12px + var(--safe-b)); }
   </style>
   <!-- §64: dynamically rewritten by printOperatorMonthlyReport() right
        before window.print() — placed after the main stylesheet so its
@@ -5176,27 +5199,77 @@ The tracking number from the carrier, or the LTL carrier's paper number. Used to
   function triggerCapture(id) { document.getElementById(id).click(); }
   // §80: onError added — a HEIC/corrupt file used to never call back,
   // silently dropping every photo picked after it.
-  function resizeImage(file, maxDim, quality, callback, onError) {
-    var reader = new FileReader();
-    var fail = function () {
+  // §82 iPhone fix: the photo stayed on "Preparing photo…" forever on
+  // iPhone. Each photo was read as a huge data: URL and decoded at full
+  // size TWICE (raw + thumb), and no canvas was ever freed — iOS Safari
+  // has a hard total-canvas-memory cap, so after a few 12–48 MP photos
+  // getContext() returned null, drawImage threw inside onload, and neither
+  // the callback nor onError ever ran. Now: object URL (no giant string),
+  // ONE decode per photo, the thumb is drawn from the small raw canvas,
+  // every canvas is shrunk to 0×0 after use, every step is in try/catch,
+  // and a 30 s watchdog guarantees the slot is always released.
+  function freeCanvas_(c) { try { c.width = 0; c.height = 0; } catch (e) {} }
+  function canvasJpeg_(src, w, h, quality) {
+    var c = document.createElement('canvas'); c.width = w; c.height = h;
+    var ctx = c.getContext('2d');
+    if (!ctx) { freeCanvas_(c); throw new Error('no canvas memory'); }
+    ctx.drawImage(src, 0, 0, w, h);
+    var url = c.toDataURL('image/jpeg', quality);
+    if (!url || url.length < 64 || url.indexOf('data:image/jpeg') !== 0) { freeCanvas_(c); throw new Error('canvas export failed'); }
+    return { canvas: c, dataUrl: url };
+  }
+  // Decodes `file` once and calls done([{base64, mimeType, dataUrl} per size]).
+  // sizes = [{max, q}, …], largest first; each smaller size is drawn from the
+  // previous canvas (cheap) instead of from the full-size photo.
+  function resizeImageSizes_(file, sizes, done, onError) {
+    var finished = false, objUrl = null, timer = null;
+    function cleanup() { if (timer) clearTimeout(timer); if (objUrl) { try { URL.revokeObjectURL(objUrl); } catch (e) {} objUrl = null; } }
+    function fail() {
+      if (finished) return; finished = true; cleanup();
       ui.toast('อ่านรูปนี้ไม่ได้ ข้ามไฟล์: ' + (file && file.name || '') + ' / Could not read this photo, skipped', 'error');
       if (onError) onError();
+    }
+    timer = setTimeout(fail, 30000);
+    var img = new Image();
+    img.onerror = fail;
+    img.onload = function () {
+      if (finished) return;
+      var made = [], prev = img, prevCanvas = null;
+      try {
+        var W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+        if (!W || !H) throw new Error('empty image');
+        sizes.forEach(function (sz) {
+          var scale = Math.min(1, sz.max / Math.max(W, H));
+          var w = Math.max(1, Math.round(W * scale)), h = Math.max(1, Math.round(H * scale));
+          var r = canvasJpeg_(prev, w, h, sz.q);
+          if (prevCanvas) freeCanvas_(prevCanvas);
+          prev = prevCanvas = r.canvas;
+          made.push({ base64: r.dataUrl.split(',')[1], mimeType: 'image/jpeg', dataUrl: r.dataUrl });
+        });
+      } catch (e) {
+        if (prevCanvas) freeCanvas_(prevCanvas);
+        fail(); return;
+      }
+      if (prevCanvas) freeCanvas_(prevCanvas);
+      img.onload = img.onerror = null; img.src = '';
+      finished = true; cleanup();
+      done(made);
     };
-    reader.onerror = fail;
-    reader.onload = function (e) {
-      var img = new Image();
-      img.onerror = fail;
-      img.onload = function () {
-        var scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-        var w = Math.round(img.width * scale), h = Math.round(img.height * scale);
-        var canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
-        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-        var dataUrl = canvas.toDataURL('image/jpeg', quality);
-        callback(dataUrl.split(',')[1], 'image/jpeg', dataUrl);
-      };
-      img.src = e.target.result;
-    };
-    reader.readAsDataURL(file);
+    try {
+      objUrl = URL.createObjectURL(file);
+      img.src = objUrl;
+    } catch (e) {
+      // very old browsers: fall back to a data: URL
+      var reader = new FileReader();
+      reader.onerror = fail;
+      reader.onload = function (ev) { img.src = ev.target.result; };
+      try { reader.readAsDataURL(file); } catch (e2) { fail(); }
+    }
+  }
+  function resizeImage(file, maxDim, quality, callback, onError) {
+    resizeImageSizes_(file, [{ max: maxDim, q: quality }], function (out) {
+      callback(out[0].base64, out[0].mimeType, out[0].dataUrl);
+    }, onError);
   }
 
   // ---------------- Multi-image upload slots (§67) ----------------
@@ -5236,14 +5309,13 @@ The tracking number from the carrier, or the LTL carrier's paper number. Used to
         return;
       }
       var skip = function () { settle(); next(i + 1); };
-      resizeImage(files[i], 1600, 0.85, function (rawBase64, rawMime) {
-        resizeImage(files[i], 400, 0.7, function (thumbBase64, thumbMime) {
-          if ((targetArray._gen || 0) !== gen) return;
-          targetArray.push({ raw: { base64: rawBase64, mimeType: rawMime }, thumb: { base64: thumbBase64, mimeType: thumbMime } });
-          settle();
-          renderImageSlotStrip_(stripContainerId, targetArray, onDone);
-          next(i + 1);
-        }, skip);
+      // §82: one decode per photo — raw (1600) and thumb (400, drawn from the raw canvas).
+      resizeImageSizes_(files[i], [{ max: 1600, q: 0.85 }, { max: 400, q: 0.7 }], function (out) {
+        if ((targetArray._gen || 0) !== gen) return;
+        targetArray.push({ raw: { base64: out[0].base64, mimeType: out[0].mimeType }, thumb: { base64: out[1].base64, mimeType: out[1].mimeType } });
+        settle();
+        renderImageSlotStrip_(stripContainerId, targetArray, onDone);
+        next(i + 1);
       }, skip);
     }
     next(0);
